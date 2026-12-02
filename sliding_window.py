@@ -14,10 +14,12 @@ from model import ClothingCNN
 
 Detection = tuple[tuple[int, int, int, int], str, float]
 EFFORT_SETTINGS = {
-    "fast": ((0.38, 0.46, 0.55), 0.70, 1200),
-    "balanced": ((0.30, 0.36, 0.42, 0.48, 0.55), 0.50, 4000),
-    "thorough": ((0.26, 0.32, 0.38, 0.44, 0.50, 0.55), 0.35, 12000),
+    1: ((0.30, 0.50, 0.75), 0.70, 1200),
+    2: ((0.18, 0.28, 0.42, 0.60, 0.82), 0.50, 4000),
+    3: ((0.12, 0.20, 0.30, 0.44, 0.60, 0.78, 0.95), 0.35, 12000),
 }
+EFFORT_ALIASES = {"fast": 1, "balanced": 2, "thorough": 3}
+MERGE_GAP_RATIO = 0.05
 
 
 def intersection_over_union(box_a: tuple[int, int, int, int], box_b: tuple[int, int, int, int]) -> float:
@@ -34,6 +36,74 @@ def intersection_over_union(box_a: tuple[int, int, int, int], box_b: tuple[int, 
 
 def _box_area(box: tuple[int, int, int, int]) -> int:
     return max(0, box[2] - box[0]) * max(0, box[3] - box[1])
+
+
+def _boxes_are_adjacent(
+    first: tuple[int, int, int, int],
+    second: tuple[int, int, int, int],
+    gap_ratio: float,
+) -> bool:
+    first_width = first[2] - first[0]
+    first_height = first[3] - first[1]
+    second_width = second[2] - second[0]
+    second_height = second[3] - second[1]
+    if min(first_width, first_height, second_width, second_height) <= 0:
+        return False
+    if (
+        max(first_width, second_width) > 2.5 * min(first_width, second_width)
+        or max(first_height, second_height) > 2.5 * min(first_height, second_height)
+    ):
+        return False
+
+    horizontal_gap = max(0, max(first[0], second[0]) - min(first[2], second[2]))
+    vertical_gap = max(0, max(first[1], second[1]) - min(first[3], second[3]))
+    horizontal_overlap = max(0, min(first[2], second[2]) - max(first[0], second[0]))
+    vertical_overlap = max(0, min(first[3], second[3]) - max(first[1], second[1]))
+
+    side_by_side = (
+        horizontal_gap <= gap_ratio * min(first_width, second_width)
+        and vertical_overlap >= 0.5 * min(first_height, second_height)
+    )
+    stacked = (
+        vertical_gap <= gap_ratio * min(first_height, second_height)
+        and horizontal_overlap >= 0.5 * min(first_width, second_width)
+    )
+    diagonal = (
+        horizontal_gap <= gap_ratio * min(first_width, second_width)
+        and vertical_gap <= gap_ratio * min(first_height, second_height)
+    )
+    return side_by_side or stacked or diagonal
+
+
+def _merge_adjacent_detections(detections: list[Detection]) -> list[Detection]:
+    remaining = list(detections)
+    merged: list[Detection] = []
+    while remaining:
+        anchor, label, confidence = remaining.pop(0)
+        group = [anchor]
+        ungrouped: list[Detection] = []
+        for box, candidate_label, candidate_confidence in remaining:
+            if candidate_label == label and _boxes_are_adjacent(
+                anchor, box, MERGE_GAP_RATIO
+            ):
+                group.append(box)
+                confidence = max(confidence, candidate_confidence)
+            else:
+                ungrouped.append((box, candidate_label, candidate_confidence))
+        remaining = ungrouped
+        merged.append(
+            (
+                (
+                    min(box[0] for box in group),
+                    min(box[1] for box in group),
+                    max(box[2] for box in group),
+                    max(box[3] for box in group),
+                ),
+                label,
+                confidence,
+            )
+        )
+    return merged
 
 
 def _overlap_over_smaller(
@@ -105,22 +175,26 @@ def _is_composite_detection(
     )
 
 
-def suppress_overlaps(detections: list[Detection], threshold: float) -> list[Detection]:
+def suppress_overlaps(
+    detections: list[Detection],
+    group_rate: float,
+) -> list[Detection]:
     kept: list[Detection] = []
     for detection in sorted(
         detections, key=lambda item: (_box_area(item[0]), -item[2])
     ):
         if all(
             detection[1] != previous[1]
-            or intersection_over_union(detection[0], previous[0]) < threshold
+            or intersection_over_union(detection[0], previous[0]) < group_rate
             for previous in kept
         ):
             kept.append(detection)
-    return [
+    kept = [
         detection
         for detection in kept
-        if not _is_composite_detection(detection, kept, threshold)
+        if not _is_composite_detection(detection, kept, group_rate)
     ]
+    return _merge_adjacent_detections(kept)
 
 
 def _position_count(length: int, window: int, stride: int) -> int:
@@ -221,13 +295,19 @@ def _scale_positions(length: int, window: int, stride: int, limit: int) -> list[
 def generate_window_boxes(
     image_size: tuple[int, int],
     model_image_size: tuple[int, int],
-    effort: str = "balanced",
+    effort: int | str = 2,
     max_windows: int | None = None,
     window_width: int | None = None,
     window_height: int | None = None,
     stride: int | None = None,
 ) -> list[tuple[int, int, int, int]]:
-    if effort not in EFFORT_SETTINGS:
+    if isinstance(effort, str):
+        if effort not in EFFORT_ALIASES:
+            raise ValueError(f"Nieznany poziom effortu: {effort}")
+        effort_level = EFFORT_ALIASES[effort]
+    else:
+        effort_level = effort
+    if effort_level not in EFFORT_SETTINGS:
         raise ValueError(f"Nieznany poziom effortu: {effort}")
     if min(image_size) < 1 or min(model_image_size) < 1:
         raise ValueError("Wymiary obrazu muszą być dodatnie.")
@@ -238,7 +318,7 @@ def generate_window_boxes(
     if stride is not None and stride < 1:
         raise ValueError("Stride musi być dodatni.")
 
-    scales, stride_fraction, default_max_windows = EFFORT_SETTINGS[effort]
+    scales, stride_fraction, default_max_windows = EFFORT_SETTINGS[effort_level]
     budget = default_max_windows if max_windows is None else max_windows
     if budget < 1:
         raise ValueError("Maksymalna liczba okien musi być dodatnia.")
@@ -296,10 +376,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--window-width", type=int)
     parser.add_argument("--window-height", type=int)
     parser.add_argument("--stride", type=int)
-    parser.add_argument("--effort", choices=tuple(EFFORT_SETTINGS), default="balanced")
+    parser.add_argument("--effort", type=int, choices=tuple(EFFORT_SETTINGS), default=2)
     parser.add_argument("--max-windows", type=int)
     parser.add_argument("--threshold", type=float, default=0.85)
-    parser.add_argument("--group_rate", type=float, default=0.3)
+    parser.add_argument("--group-rate", type=float, default=0.3)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     return parser.parse_args()
 
