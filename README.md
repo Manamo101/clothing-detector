@@ -200,21 +200,25 @@ python .\sliding_window.py `
   --model ".\runs\clothing_cnn\best_model.pt" `
   --image ".\duze_zdjecie.jpg" `
   --output ".\wynik.jpg" `
-  --window-width 256 `
-  --window-height 256 `
-  --stride 64 `
+  --effort balanced `
+  --max-windows 4000 `
   --threshold 0.85
 ```
 
 Parametry:
 
-- `--window-width`, `--window-height` — rozmiar przesuwanego okna,
-- `--stride` — przesunięcie okna w pikselach,
+- `--effort` — `fast`, `balanced` albo `thorough`; poziomy zwiększają liczbę skal i gęstość skanowania,
+- `--max-windows` — maksymalna liczba wycinków do sprawdzenia; domyślne limity to 1200, 4000 i 12000 zależnie od poziomu effortu,
+- `--window-width`, `--window-height` — opcjonalny maksymalny rozmiar okna; bez nich rozmiar jest dobierany z wymiarów zdjęcia i proporcji wejścia modelu,
+- `--stride` — opcjonalny krok w pikselach; bez niego krok jest dobierany do rozmiaru okna,
 - `--threshold` — minimalna pewność predykcji,
-- `--nms-iou` — próg usuwania nakładających się detekcji.
+- `--group_rate` — próg nakładania ramek używany do grupowania/usuwania duplikatów.
 
-Wynik zostanie zapisany jako obraz z prostokątami i etykietami klas.
-Mniejsze `stride` daje dokładniejsze skanowanie, ale zwiększa czas działania.
+Skanowanie używa kilku rozmiarów okien. Selekcja kandydatów preferuje mniejsze ramki i usuwa większą ramkę obejmującą co najmniej dwie odrębne, mniejsze detekcje. Nie wymaga, aby obiekt był w całości widoczny w wycinku — częściowa detekcja może zostać zachowana, jeśli przekroczy próg pewności.
+
+Wynik zostanie zapisany jako obraz z prostokątami i etykietami klas. Wyższy effort zwykle poprawia szansę znalezienia małych obiektów, ale wykonuje więcej predykcji. `--max-windows` nakłada twardy limit na liczbę sprawdzanych wycinków.
+
+To nadal demonstracyjne wykrywanie oparte na klasyfikatorze: model przypisuje klasę każdemu wycinkowi i nie ma osobnej klasy tła ani treningu na częściowo widocznych obiektach. Dlatego nie gwarantuje poprawnych ramek, może oznaczyć tło jako ubranie albo nie rozpoznać częściowego obiektu. Jeżeli potrzebna jest wiarygodna detekcja wielu obiektów, użyj detektora obiektów, np. YOLO przez Ultralytics albo Faster R-CNN/SSD z `torchvision`. Wymaga to danych treningowych z adnotacjami ramek (bounding boxes) i trenowania lub fine-tuningu detektora.
 
 ## Pliki projektu
 
